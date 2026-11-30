@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use ygopro::{
 	duel::{Duel, PlayerIndex},
-	message::{DuelStart, DuelEnd, GenerateReplay},
+	message::{DuelStart, DuelEnd, GenerateReplay, SendDeckValidation},
 	single_duel::{SingleDuel, ygopro_handlers::{HandlerEx, SINGLE_DUEL_YGOPRO_HANDLERS_EX}},
 	tag_duel::{TagDuel, TeamIndex, ygopro_handlers::{HandlerEx as TagHandlerEx, TAG_DUEL_YGOPRO_HANDLERS_EX}},
 	ygopro_handlers::{Handler, HandlerEx as GeneralHandlerEx, Request, YGOPRO_HANDLERS, YGOPRO_HANDLERS_EX},
@@ -124,7 +124,7 @@ impl<Req: Send, State: Send + ContainsMap, Res: Send> FromRequest<Req, State, Re
 
 fn save_ready_deck(duel: &Duel, index: PlayerIndex, config: &RecordConfig) {
 	let Some(player) = duel.get(index) else { return };
-	// 首局 HsReady 成功、或换备 UpdateDeck 成功之后，内部才将 ready 设为 true。
+	// 只保存已准备成功的卡组；普通准备需要等异步校验完成，NC 则会立即准备成功。
 	if player.ready {
 		config.0.lock().unwrap().store_accepted_deck(index.0, Some(player.deck.clone()));
 	}
@@ -134,6 +134,13 @@ fn save_ready_deck(duel: &Duel, index: PlayerIndex, config: &RecordConfig) {
 #[register_to(YGOPRO_HANDLERS)]
 fn on_ready(duel: &mut Duel, index: PlayerIndex, config: RecordConfig) {
 	save_ready_deck(duel, index, &config);
+}
+
+// HsReady 只发起校验，SendDeckValidation 才会在通过后把 ready 设为 true。
+#[after(SendDeckValidation)]
+#[register_to(YGOPRO_HANDLERS_EX as GeneralHandlerEx)]
+fn on_deck_validated(duel: &mut Duel, message: &SendDeckValidation, config: RecordConfig) {
+	save_ready_deck(duel, message.player, &config);
 }
 
 #[after(ctos::UpdateDeck)]
