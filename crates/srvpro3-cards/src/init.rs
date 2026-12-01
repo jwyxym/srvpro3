@@ -2,7 +2,7 @@ mod cdb;
 mod lflist;
 mod ypk;
 
-use anyhow::Error;
+use anyhow::{Context, Error};
 use walkdir::WalkDir;
 use parking_lot::RwLock;
 use std::{collections::{BTreeMap, HashMap}, sync::Arc};
@@ -81,21 +81,22 @@ pub async fn init() -> Result<(), Error> {
 			.max_depth(1)
 			.into_iter() {
 			if let Ok(i) = i {
+				if i.file_type().is_dir() { continue; }
 				if let Some(name) = i.file_name().to_str() {
 					if name.ends_with(".cdb") {
-						if let Ok(cards) = cdb::read(i.path()).await {
-							for card in cards {
-								if snapshot.cards.contains_key(&card.code) {
-									continue;
-								}
-								snapshot.sources.insert(card.code, i.path().to_string_lossy().into_owned());
-								snapshot.cards.insert(card.code, card);
-							}
+						let cards: Vec<Card> = cdb::read(i.path()).await
+							.with_context(|| format!("加载卡库 {}", i.path().display()))?;
+						for card in cards {
+							if snapshot.cards.contains_key(&card.code) { continue; }
+							snapshot.sources.insert(card.code, i.path().to_string_lossy().into_owned());
+							snapshot.cards.insert(card.code, card);
 						}
 					} else if name.ends_with("lflist.conf") {
-						let _ = lflist::read_path(&mut snapshot.lflists, i.path());
+						lflist::read_path(&mut snapshot.lflists, i.path())
+							.with_context(|| format!("加载禁限卡表 {}", i.path().display()))?;
 					} else if ypk && (name.ends_with(".ypk") || name.ends_with(".zip")) {
-						let _ = ypk::read(&mut snapshot, i.path());
+						ypk::read(&mut snapshot, i.path())
+							.with_context(|| format!("加载卡包 {}", i.path().display()))?;
 					}
 				}
 			}

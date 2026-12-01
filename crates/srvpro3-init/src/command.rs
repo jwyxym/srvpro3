@@ -46,8 +46,8 @@ pub async fn command() -> Result<(), Error> {
 		if let Some(response) = response {
 			if let Err(error) = &result { error!("HTTP重载失败：{error:#}"); }
 			let _ = response.send(result);
-		} else {
-			result?;
+		} else if let Err(error) = result {
+			error!("控制台重载失败：{error:#}");
 		}
 	}
 	Ok(())

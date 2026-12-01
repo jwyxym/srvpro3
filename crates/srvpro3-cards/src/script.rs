@@ -16,8 +16,8 @@ pub fn script(name: &str) -> Result<Vec<u8>, Error> {
 
 	let snapshot: Arc<CardsSnapshot> = get()?;
 	for pack in &snapshot.packs {
-		if let Some(content) = pack.script(name)? {
-			return Ok(content);
+		if let Some(content) = pack.script(name) {
+			return Ok(content.to_vec());
 		}
 	}
 

@@ -1,58 +1,59 @@
-use std::{collections::HashMap, path::Path, fs::File, io::Read};
-use anyhow::Error;
-use parking_lot::Mutex;
+use std::{collections::HashMap, fs::{File, Metadata}, io::Read, path::Path};
+use anyhow::{Context, Error, ensure};
 use zip::{ZipArchive, read::ZipFile};
+use ygopro_cdb_reader::Card;
 
-use super::{cdb, lflist, CardsSnapshot};
+use super::{CardsSnapshot, cdb, lflist};
 
 #[derive(Debug)]
 pub struct YPK {
-	archive: Mutex<ZipArchive<File>>,
-	script: HashMap<String, usize>
+	scripts: HashMap<String, Vec<u8>>,
 }
 
 impl YPK {
-	pub fn script(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
-		let Some(index) = self.script.get(name) else { return Ok(None) };
-		let mut archive = self.archive.lock();
-		let mut file = archive.by_index(*index)?;
-		let mut content = Vec::new();
-		file.read_to_end(&mut content)?;
-		Ok(Some(content))
+	pub fn script(&self, name: &str) -> Option<&[u8]> {
+		self.scripts.get(name).map(Vec::as_slice)
 	}
 }
 
-pub fn read<P: AsRef<Path>>(snapshot: &mut CardsSnapshot, i: P) -> Result<(), Error> {
-	let source: String = i.as_ref().to_string_lossy().into_owned();
-	let file: File = File::open(i)?;
+pub fn read(snapshot: &mut CardsSnapshot, path: &Path) -> Result<(), Error> {
+	let source: String = path.to_string_lossy().into_owned();
+	let file: File = File::open(path)?;
+	let metadata: Metadata = file.metadata()?;
 	let mut archive: ZipArchive<File> = ZipArchive::new(file)?;
-	let len: usize = archive.len();
-	let mut script: HashMap<String, usize> = HashMap::new();
-	for i in 0..len {
-		let mut file: ZipFile<'_> = archive.by_index(i)?;
+	let mut scripts: HashMap<String, Vec<u8>> = HashMap::new();
+
+	for index in 0..archive.len() {
+		let mut file: ZipFile<'_> = archive.by_index(index)
+			.with_context(|| format!("读取卡包条目 {index}"))?;
 		if file.is_dir() { continue; }
-		let name: String = String::from(file.name());
+
+		let name: String = file.name().to_owned();
 		if name.starts_with("script/") && name.ends_with(".lua") {
-			script.insert(name, i);
+			// 脚本读至末尾并校验 CRC，保存字节以免后续同名上传改写已生效的脚本。
+			let mut content: Vec<u8> = Vec::new();
+			file.read_to_end(&mut content).with_context(|| format!("读取脚本 {name}"))?;
+			scripts.insert(name, content);
 		} else if !name.contains('/') {
 			if name.ends_with("lflist.conf") {
 				let mut content: String = String::new();
-				if file.read_to_string(&mut content).is_ok() {
-					let _ = lflist::read(&mut snapshot.lflists, content);
-				}
+				file.read_to_string(&mut content).with_context(|| format!("读取禁限卡表 {name}"))?;
+				lflist::read(&mut snapshot.lflists, content).with_context(|| format!("加载禁限卡表 {name}"))?;
 			} else if name.ends_with(".cdb") {
 				let mut content: Vec<u8> = Vec::new();
-				if file.read_to_end(&mut content).is_ok() {
-					if let Ok(cards) = cdb::read_buffer(content) {
-						for card in cards {
-							snapshot.sources.insert(card.code, source.clone());
-							snapshot.cards.insert(card.code, card);
-						}
-					}
+				file.read_to_end(&mut content).with_context(|| format!("读取卡库 {name}"))?;
+				let cards: Vec<Card> = cdb::read_buffer(content).with_context(|| format!("解析卡库 {name}"))?;
+				for card in cards {
+					snapshot.sources.insert(card.code, source.clone());
+					snapshot.cards.insert(card.code, card);
 				}
 			}
 		}
 	}
-	snapshot.packs.push(YPK { archive: Mutex::new(archive), script });
+
+	let current: Metadata = archive.into_inner().metadata()?;
+	ensure!(metadata.len() == current.len() && metadata.modified()? == current.modified()?,
+		"卡包在加载期间发生变化，请等待上传完成后重试");
+	snapshot.packs.push(YPK { scripts });
 	Ok(())
 }
