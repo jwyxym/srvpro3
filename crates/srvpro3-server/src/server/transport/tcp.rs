@@ -18,6 +18,7 @@ pub async fn listen(listener: TcpListener, ready: mpsc::Sender<Connection>) -> R
 				let ready = ready.clone();
 				clients.spawn(async move {
 					socket.set_nodelay(true).context("设置 TCP_NODELAY 失败")?;
+					let tcp_socket: Option<Arc<Socket>> = prepare_keepalive(&socket, Protocol::Tcp);
 					let (read, write) = socket.into_split();
 					let input = LengthDelimitedCodec::builder().length_field_type::<u16>()
 						.little_endian().new_read(read)
@@ -26,7 +27,7 @@ pub async fn listen(listener: TcpListener, ready: mpsc::Sender<Connection>) -> R
 						.little_endian().new_write(write)
 						.sink_map_err(anyhow::Error::from)
 						.with(|bytes: Vec<u8>| futures::future::ready(Ok(bytes.into())));
-					session(Box::pin(input), Box::pin(output), ready, None, address.ip(), Protocol::Tcp).await
+					session(Box::pin(input), Box::pin(output), ready, None, address.ip(), Protocol::Tcp, tcp_socket).await
 						.with_context(|| format!("客户端 {address}"))
 				});
 			}

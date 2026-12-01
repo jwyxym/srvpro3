@@ -395,8 +395,19 @@ pub async fn run(
 				// 与 srvpro2 一致：对局中的离开请求按断线处理并保留座位，不直接判负结束房间。
 				// 否则一条 LEAVE_GAME 就会让引擎给对手判胜，其他玩家也被一并断开。
 				if matches!(message, ctos::Message::LeaveGame(_)) {
-					if eligible(&record.lock().unwrap(), id) {
-						srvpro3_log::warn!("房间 {room_id} 连接 {id} 在对局中请求离开，按断线处理并保留座位");
+					{
+						let mut record: MutexGuard<'_, RoomRecord> = record.lock().unwrap();
+						if eligible(&record, id) {
+							srvpro3_log::warn!("房间 {room_id} 连接 {id} 在对局中请求离开，按断线处理并保留座位");
+							if seconds != 0 && closing.is_none()
+								&& let Some(player) = record.players.get_mut(&id)
+								&& player.protocol == Protocol::Udp
+							{
+								// UDP 客户端等待离场确认；确认只关闭旧传输，重连仍使用原座位。
+								close_transport(player.protocol, &player.outgoing, player.close.take(), player.position);
+								udp_leave_sent = true;
+							}
+						}
 					}
 					live = None;
 					continue;

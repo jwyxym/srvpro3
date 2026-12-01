@@ -1,8 +1,17 @@
-use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, net::IpAddr, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 use super::host::DuelHost;
 use ygopro_data::{data::Deck, constants::{CorePlayer, Netplayer, DuelStage}, message::{ctos, stoc, gm}};
 use super::{history, player::PlayerRecord, DuelRecord};
 use crate::rooms::{RoomList, RoomPlayer, ChatInfo};
+
+pub type RoomOccupants = Mutex<BTreeMap<u64, RoomOccupant>>;
+
+pub struct RoomOccupant {
+	pub ip: IpAddr,
+	pub name: String,
+	pub probe: super::transport::ConnectionProbe,
+	pub released: tokio::sync::watch::Sender<()>,
+}
 
 pub struct RoomEntry {
 	pub host: DuelHost,
@@ -11,6 +20,7 @@ pub struct RoomEntry {
 	pub connections: usize,
 	pub bot_only_since: Option<tokio::time::Instant>,
 	pub record: Arc<Mutex<RoomRecord>>,
+	pub occupants: Arc<RoomOccupants>,
 }
 
 #[derive(Debug)]

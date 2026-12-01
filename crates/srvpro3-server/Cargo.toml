@@ -16,13 +16,14 @@ unicode-normalization.workspace = true
 parking_lot.workspace = true
 linkme.workspace = true
 tokio.workspace = true
+socket2.workspace = true
 binrw.workspace = true
 futures.workspace = true
 tokio-util.workspace = true
 anyhow.workspace = true
 log.workspace = true
 rand.workspace = true
-mlua = { version = "0.12", default-features = false, features = ["send"] }
+mlua.workspace = true
 rust-s3.workspace = true
 chrono.workspace = true
 ygopro.workspace = true

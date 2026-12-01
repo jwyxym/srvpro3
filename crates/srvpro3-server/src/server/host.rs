@@ -1,10 +1,12 @@
-use std::{any::Any, collections::VecDeque, pin::Pin, time::Duration};
+use std::{any::Any, collections::VecDeque, pin::Pin, sync::Weak, time::Duration};
 use futures::{Stream, StreamExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use ygopro::{Configuration, command::{CommandHandler, COMMANDS}, duel::{Duel, Request, SendTarget}, message::ClientJoin, single_duel::SingleDuel, tag_duel::TagDuel, ygopro_handlers::{Handler, Request as ClientRequest, RequestEx, YGOPRO_HANDLERS}};
 use ygopro_data::{complex::Complex, constants::{Mode, Netplayer}, message::{HostInfo, ctos, stoc}};
 use ygopro_derive::{Attachment, before, command, register_to};
 use ygopro_handler::StopFlag;
+
+use super::room::RoomOccupants;
 
 pub const NAME: &str = module_path!();
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,11 +50,13 @@ impl DuelHost {
 		async move { let _ = finished.wait_for(|value| *value).await; }
 	}
 
-	pub fn add(&self, input: impl Stream<Item = ctos::Message> + Unpin + Send + 'static) -> Pin<Box<dyn Stream<Item = Complex<stoc::Message>> + Send>> {
+	pub fn add(&self, input: impl Stream<Item = ctos::Message> + Unpin + Send + 'static, occupants: Weak<RoomOccupants>, id: u64) -> Pin<Box<dyn Stream<Item = Complex<stoc::Message>> + Send>> {
 		let (output, receiver) = mpsc::unbounded_channel();
 		let (sender, messages) = mpsc::unbounded_channel();
 		let (position_sender, position) = oneshot::channel();
-		let cleanup = Cleanup { input: self.input.clone(), sender: sender.clone() };
+		let cleanup: Cleanup = Cleanup {
+			input: self.input.clone(), leave: ConnectionLeave { sender: sender.clone(), occupants, id }
+		};
 		let _ = self.input.send(Request::MessageEx(RequestEx {
 			message: ClientJoin { stoc_sender: sender, position_sender: Some(position_sender) }.into(),
 			extra: SendTarget::None,
@@ -67,12 +71,19 @@ impl DuelHost {
 // 即使任务被取消，也排队清理原连接。清理时在引擎线程内重新定位，不能使用旧座位号。
 struct Cleanup {
 	input: mpsc::UnboundedSender<Request>,
+	leave: ConnectionLeave,
+}
+
+#[derive(Clone)]
+struct ConnectionLeave {
 	sender: OutputSender,
+	occupants: Weak<RoomOccupants>,
+	id: u64,
 }
 
 impl Drop for Cleanup {
 	fn drop(&mut self) {
-		let _ = self.input.send(Request::Command { name: "srvpro_connection_leave", arguments: Some(Box::new(self.sender.clone())) });
+		let _ = self.input.send(Request::Command { name: "srvpro_connection_leave", arguments: Some(Box::new(self.leave.clone())) });
 	}
 }
 
@@ -172,9 +183,23 @@ pub struct Leaves {
 #[command]
 #[register_to(COMMANDS as CommandHandler with &'static str)]
 fn srvpro_connection_leave(duel: &mut Duel, arguments: &mut Box<dyn Any + Send>, leaves: &mut Leaves) {
-	let Some(sender) = arguments.downcast_ref::<OutputSender>() else { return; };
-	leaves.pending.push_back(sender.clone());
+	let Some(leave) = arguments.downcast_ref::<ConnectionLeave>() else { return; };
+	leaves.pending.push_back(leave.sender.clone());
 	duel.queue_request(ctos::LeaveGame, Netplayer::Unknown);
+	// 确认命令排在 LeaveGame 后，只有引擎中的连接已移除才释放进房占用。
+	let _ = duel.request_sender.send(Request::Command {
+		name: "srvpro_connection_left", arguments: Some(Box::new(leave.clone())),
+	});
+}
+
+#[command]
+#[register_to(COMMANDS as CommandHandler with &'static str)]
+fn srvpro_connection_left(duel: &mut Duel, arguments: &mut Box<dyn Any + Send>) {
+	let Some(leave) = arguments.downcast_ref::<ConnectionLeave>() else { return; };
+	if connection_position(duel, &leave.sender).is_some() { return; }
+	if let Some(occupants) = leave.occupants.upgrade() {
+		occupants.lock().unwrap().remove(&leave.id);
+	}
 }
 
 #[before(ctos::LeaveGame, priority = 128)]
@@ -182,13 +207,16 @@ fn srvpro_connection_leave(duel: &mut Duel, arguments: &mut Box<dyn Any + Send>,
 fn leaving(duel: &mut Duel, request: &mut ClientRequest, leaves: &mut Leaves, stop: &mut StopFlag) {
 	if request.extra != Netplayer::Unknown { return; }
 	let Some(sender) = leaves.pending.pop_front() else { stop.0 = true; return; };
-	let position = duel.players.iter().enumerate().find_map(|(index, player)| {
-		player.as_ref().filter(|player| player.stoc_sender.same_channel(&sender)).map(|_| Netplayer::Player(index as u8))
-	}).or_else(|| duel.observers.iter().find_map(|(index, player)| {
-		player.stoc_sender.same_channel(&sender).then_some(Netplayer::Observer(index as u8))
-	})).or_else(|| duel.uninit_players.iter().find_map(|(index, player)| {
-		player.stoc_sender.same_channel(&sender).then_some(Netplayer::Undecided(index as u8))
-	}));
 	// 不存在说明已经被踢出或已移除，不得再按旧位置清理其他连接。
-	if let Some(position) = position { request.extra = position; } else { stop.0 = true; }
+	if let Some(position) = connection_position(duel, &sender) { request.extra = position; } else { stop.0 = true; }
+}
+
+fn connection_position(duel: &Duel, sender: &OutputSender) -> Option<Netplayer> {
+	duel.players.iter().enumerate().find_map(|(index, player)| {
+		player.as_ref().filter(|player| player.stoc_sender.same_channel(sender)).map(|_| Netplayer::Player(index as u8))
+	}).or_else(|| duel.observers.iter().find_map(|(index, player)| {
+		player.stoc_sender.same_channel(sender).then_some(Netplayer::Observer(index as u8))
+	})).or_else(|| duel.uninit_players.iter().find_map(|(index, player)| {
+		player.stoc_sender.same_channel(sender).then_some(Netplayer::Undecided(index as u8))
+	}))
 }

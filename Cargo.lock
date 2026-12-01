@@ -4376,6 +4376,7 @@ dependencies = [
  "rust-s3",
  "serde",
  "serde_json",
+ "socket2",
  "srvpro3-cards",
  "srvpro3-config",
  "srvpro3-database",

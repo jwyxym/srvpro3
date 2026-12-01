@@ -20,7 +20,7 @@ pub use cloud_replay::export as export_replay;
 mod bot;
 mod tournament;
 
-use room::{RoomEntry, RoomRecord};
+use room::{RoomEntry, RoomOccupant, RoomOccupants, RoomRecord};
 use player::PlayerRecord;
 
 use super::rooms;
@@ -30,7 +30,7 @@ use parking_lot::{RawRwLock, lock_api::RwLock};
 use anyhow::Error;
 use futures::stream;
 use tokio::{
-	sync::{mpsc, oneshot, watch::Receiver},
+	sync::{mpsc, oneshot, watch::{self, Receiver}},
 	task::JoinSet,
 	spawn
 };
@@ -50,6 +50,10 @@ pub struct DuelRecord {
 	pub duel_players: BTreeMap<CorePlayer, Vec<u64>>,
 }
 
+
+const LOBBY_PROBE_TIMEOUT: Duration = Duration::from_secs(9);
+const MAX_PENDING_LOBBY_JOINS: usize = 64;
+type LobbyJoin = (transport::Connection, Option<tournament::Admission>);
 
 pub struct Server {
 	room_list: rooms::RoomList,
@@ -113,6 +117,7 @@ impl Server {
 			return Ok(());
 		}
 		let mut admissions = JoinSet::new();
+		let mut lobby_joins: JoinSet<Option<LobbyJoin>> = JoinSet::new();
 		let mut reports = JoinSet::new();
 		let mut reporting = BTreeSet::new();
 		let mut closed_matches = BTreeMap::new();
@@ -188,7 +193,7 @@ impl Server {
 							record.tournament.is_some() && tournament::watchable(record.stage)
 						});
 					if watching {
-						self.accept_connection(connection, None)?;
+						self.accept_connection(connection, None, Some(&mut lobby_joins))?;
 						continue;
 					}
 					let existing = password::Password::parse(&connection.handshake.pass).ok()
@@ -211,13 +216,20 @@ impl Server {
 								|| closed_matches.get(&value.report_key()).is_some_and(|closed| *closed >= value.requested_at)) {
 								Self::reject_with_reason(connection, "比赛成绩正在处理或待裁判确认，请稍后重试");
 							} else {
-								self.accept_connection(connection, admission)?;
+								self.accept_connection(connection, admission, Some(&mut lobby_joins))?;
 							}
 						}
 						Ok((connection, Err(error))) => {
 							Self::reject_with_reason(connection, &error.to_string());
 						}
 						Err(error) => error!("赛事匹配任务异常：{error}"),
+					}
+				}
+				Some(result) = lobby_joins.join_next(), if !lobby_joins.is_empty() => {
+					match result {
+						Ok(Some((connection, admission))) => self.accept_connection(connection, admission, None)?,
+						Ok(None) => {}
+						Err(error) => error!("等待旧连接释放的任务异常：{error}"),
 					}
 				}
 				Some(result) = reports.join_next(), if !reports.is_empty() => {
@@ -278,9 +290,11 @@ impl Server {
 		if connection.protocol == transport::Protocol::Udp {
 			let _ = connection.outgoing.try_send(reconnect::bytes(stoc::LeaveGame { pos: Netplayer::Unknown }.into()));
 			if let Some(close) = connection.close.take() {
+				let outgoing: mpsc::Sender<Vec<u8>> = connection.outgoing.clone();
 				spawn(async move {
 					tokio::time::sleep(Duration::from_millis(200)).await;
 					let _ = close.send(());
+					drop(outgoing);
 				});
 			}
 		} else {
@@ -325,9 +339,20 @@ impl Server {
 		Some(connection)
 	}
 
-	fn accept_connection(&mut self, connection: transport::Connection, admission: Option<tournament::Admission>) -> Result<(), Error> {
+	fn accept_connection(
+		&mut self,
+		connection: transport::Connection,
+		admission: Option<tournament::Admission>,
+		lobby_joins: Option<&mut JoinSet<Option<LobbyJoin>>>,
+	) -> Result<(), Error> {
 		if connection.outgoing.is_closed() { return Ok(()); }
-		let Some(mut connection) = self.resume_connection(connection) else { return Ok(()) };
+		let mut connection: transport::Connection = if lobby_joins.is_some() {
+			let Some(connection) = self.resume_connection(connection) else { return Ok(()); };
+			connection
+		} else {
+			// 正在等旧座位释放的请求不能接管后来进入对局的连接。
+			connection
+		};
 		let current = srvpro3_config::get()?.tournament.clone();
 		if admission.as_ref().is_some_and(|value| value.api.config != current && !self.rooms.contains_key(&value.room_id()))
 			|| (admission.is_none() && current.enabled && connection.handshake.pass.is_empty()) {
@@ -368,6 +393,41 @@ impl Server {
 		let mut watching_tournament = false;
 		if let Some(room) = self.rooms.get(&room_id) {
 			let record = room.record.lock().unwrap();
+			// 等待房只看本实例的占用，覆盖已入座和正在进入引擎的连接。
+			if record.stage == DuelStage::Begin && !is_bot {
+				let mut occupants = room.occupants.lock().unwrap();
+				if let Some(old) = occupants.values_mut().find(|old: &&mut RoomOccupant| {
+					old.ip == connection.peer_ip && old.name == connection.handshake.name
+				}) {
+					if let Some(tasks) = lobby_joins.filter(|tasks| tasks.len() < MAX_PENDING_LOBBY_JOINS)
+						&& record.tournament.is_none()
+					{
+						let probe_reply: Option<watch::Receiver<bool>> = old.probe.request();
+						let mut released: watch::Receiver<()> = old.released.subscribe();
+						tasks.spawn(async move {
+							tokio::select! {
+								biased;
+								_ = connection.outgoing.closed() => None,
+								result = tokio::time::timeout(LOBBY_PROBE_TIMEOUT, released.changed()) => {
+									if result.is_ok() {
+										Some((connection, admission))
+									} else {
+										Self::reject_with_reason(connection, "同名连接仍在此房间，请等旧连接断开后再试。");
+										None
+									}
+								}
+								_ = transport::wait_for_probe(probe_reply) => {
+									Self::reject_with_reason(connection, "同名连接仍在此房间，请等旧连接断开后再试。");
+									None
+								}
+							}
+						});
+					} else {
+						Self::reject_with_reason(connection, "同名连接仍在此房间，请等旧连接断开后再试。");
+					}
+					return Ok(());
+				}
+			}
 			watching_tournament = admission.is_none() && record.tournament.is_some()
 				&& tournament::watchable(record.stage) && srvpro3_config::get()?.server.watch;
 			let check = if let Some(value) = &admission {
@@ -431,6 +491,7 @@ impl Server {
 				connections: 0,
 				bot_only_since: None,
 				record,
+				occupants: Arc::new(RoomOccupants::default()),
 			}
 		});
 		room.connections += 1;
@@ -490,7 +551,14 @@ impl Server {
 		let input = stream::unfold(engine_receiver, |mut receiver| async move {
 			receiver.recv().await.map(|message| (message, receiver))
 		});
-		let output = room.host.add(Box::pin(input));
+		let (released, _): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
+		room.occupants.lock().unwrap().insert(connection_id, RoomOccupant {
+			ip: connection.peer_ip,
+			name: connection.handshake.name.clone(),
+			probe: std::mem::take(&mut connection.probe),
+			released,
+		});
+		let output = room.host.add(Box::pin(input), Arc::downgrade(&room.occupants), connection_id);
 		let finished: Receiver<bool> = room.host.finished_sender.subscribe();
 		let (resume_sender, resume_receiver) = mpsc::channel(1);
 		let resuming: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));

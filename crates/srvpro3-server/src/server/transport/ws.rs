@@ -14,6 +14,7 @@ pub async fn listen(listener: TcpListener, ready: mpsc::Sender<Connection>) -> R
 				let ready = ready.clone();
 				clients.spawn(async move {
 					socket.set_nodelay(true).context("设置 WebSocket TCP_NODELAY 失败")?;
+					let tcp_socket: Option<Arc<Socket>> = prepare_keepalive(&socket, Protocol::Ws);
 					let config = WebSocketConfig::default().max_message_size(Some(1024 * 1024)).max_frame_size(Some(1024 * 1024));
 					let socket = timeout(TIMEOUT, accept_async_with_config(socket, Some(config))).await??;
 					let (write, read) = socket.split();
@@ -33,7 +34,7 @@ pub async fn listen(listener: TcpListener, ready: mpsc::Sender<Connection>) -> R
 					let output = write.sink_map_err(anyhow::Error::from).with(|body| {
 						futures::future::ready(packet(body).map(|bytes| Message::Binary(bytes.into())))
 					});
-					session(Box::pin(input), Box::pin(output), ready, None, address.ip(), Protocol::Ws).await
+					session(Box::pin(input), Box::pin(output), ready, None, address.ip(), Protocol::Ws, tcp_socket).await
 				});
 			}
 		}
