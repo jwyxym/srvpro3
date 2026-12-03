@@ -33,7 +33,7 @@ impl log::Log for Logger {
 pub fn init() -> Result<(), Error> {
 	let logger = SimpleLogger::new()
 		.with_level(Info)
-		.with_module_level("ygopro", Off)
+		// .with_module_level("ygopro", Off)
 		.with_module_level("tokio_kcp", Off)
 		.with_module_level("sqlx", Off);
 	log::set_boxed_logger(Box::new(Logger(logger)))?;
