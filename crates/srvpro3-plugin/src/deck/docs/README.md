@@ -1,5 +1,17 @@
 # WASM 导出接口
 
+## 可选的饼图合并接口
+
+统计完成后，服务端可将卡组标目分布交给插件决定哪些标目合并为“其他”。Core 模块可导出 `merge_archetypes(pointer: i32, length: i32) -> i64`，参数、返回值、内存分配和释放规则与 `classify_deck` 相同。Component 可在 `srvpro3:plugin/deck` 接口中导出 `merge-archetypes: func(distribution: string) -> string`。旧模块不导出该函数时，饼图保持原样。
+
+输入为按数量降序排列的 UTF-8 JSON 数组，`value` 为百分比（0 到 100），例如：
+
+```json
+[{"id":"blue-eyes","name":"青眼","value":80},{"id":"other-deck","name":"其他卡组","value":20}]
+```
+
+返回相同结构的 JSON 数组，例如 `[{"id":"blue-eyes","name":"青眼","value":80},{"id":"other","name":"其他","value":20}]`。插件负责决定如何合并，并确保 ID 非空且不重复、名称非空、占比非负且总和为 100（允许 0.0001 的误差）。服务端将返回的占比换算为原有的数量尺度，供前端绘图。没有样本时不调用该函数。插件函数报错、返回无效数据或签名错误时，统计请求报错。输入上限为 4 MiB，输出上限为 64 KiB。
+
 | 导出名称 | 参数类型 | 返回值类型 |
 | --- | --- | --- |
 | `memory` | 无 | WASM 32 位线性内存导出 |

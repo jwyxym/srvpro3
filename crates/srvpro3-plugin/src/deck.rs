@@ -25,6 +25,9 @@ static MODULE: LazyLock<Mutex<ModuleCache>> = LazyLock::new(|| Mutex::new(None))
 #[derive(Deserialize, Serialize)]
 pub struct Classification { pub id: String, pub name: String }
 
+#[derive(Deserialize, Serialize)]
+pub struct PieItem { pub id: String, pub name: String, pub value: f64 }
+
 #[derive(Serialize)]
 struct CardInput {
 	code: u32,
@@ -125,6 +128,14 @@ impl Deck {
 			Runtime::Component(runtime) => runtime.classify(deck),
 		}
 	}
+
+	pub fn merge_archetypes(&mut self, input: &[PieItem]) -> Result<Option<Vec<PieItem>>> {
+		let json: Vec<u8> = serde_json::to_vec(input)?;
+		match &mut self.runtime {
+			Runtime::Core(runtime) => runtime.merge_archetypes(&json),
+			Runtime::Component(runtime) => runtime.merge_archetypes(&json),
+		}
+	}
 }
 
 struct CoreDeck {
@@ -134,6 +145,7 @@ struct CoreDeck {
 	allocate: TypedFunc<i32, i32>,
 	release: TypedFunc<(i32, i32), ()>,
 	classify: TypedFunc<(i32, i32), i64>,
+	merge: Option<TypedFunc<(i32, i32), i64>>,
 }
 
 impl CoreDeck {
@@ -167,12 +179,15 @@ impl CoreDeck {
 		let allocate: TypedFunc<i32, i32> = instance.get_typed_func(&mut store, "allocate").context("WASM 缺少 allocate(i32) -> i32")?;
 		let release: TypedFunc<(i32, i32), ()> = instance.get_typed_func(&mut store, "release").context("WASM 缺少 release(i32, i32)")?;
 		let classify: TypedFunc<(i32, i32), i64> = instance.get_typed_func(&mut store, "classify_deck").context("WASM 缺少 classify_deck(i32, i32) -> i64")?;
+		let merge: Option<TypedFunc<(i32, i32), i64>> = if instance.get_export(&mut store, "merge_archetypes").is_some() {
+			Some(instance.get_typed_func(&mut store, "merge_archetypes").context("WASM merge_archetypes 必须为 (i32, i32) -> i64")?)
+		} else { None };
 		if instance.get_export(&mut store, "_initialize").is_some() {
 			let initialize: TypedFunc<(), ()> = instance.get_typed_func(&mut store, "_initialize").context("WASM _initialize 必须为 () -> ()")?;
 			initialize.call(&mut store, ()).context("WASM _initialize 执行失败")?;
 		}
 		let cards: Arc<CardsSnapshot> = srvpro3_cards::get()?;
-		Ok(Self { cards, store, memory, allocate, release, classify })
+		Ok(Self { cards, store, memory, allocate, release, classify, merge })
 	}
 
 	pub fn classify(&mut self, deck: &DeckData) -> Result<Classification> {
@@ -183,14 +198,27 @@ impl CoreDeck {
 			side: Input::section(&deck.side, &self.cards),
 		};
 		let bytes: Vec<u8> = serde_json::to_vec(&input)?;
+		let data: Vec<u8> = self.call(self.classify.clone(), &bytes)?;
+		let result: Classification = serde_json::from_slice(&data).context("WASM 分类结果必须是包含 id 和 name 的 JSON 对象")?;
+		ensure!(!result.id.trim().is_empty() && result.id.len() <= 128 && !result.name.trim().is_empty() && result.name.chars().count() <= 100, "WASM 标目标识或名称无效");
+		Ok(result)
+	}
+
+	fn merge_archetypes(&mut self, bytes: &[u8]) -> Result<Option<Vec<PieItem>>> {
+		let Some(merge) = self.merge.clone() else { return Ok(None); };
+		let data: Vec<u8> = self.call(merge, bytes)?;
+		Ok(Some(serde_json::from_slice(&data).context("WASM 合并结果必须是饼图数据数组")?))
+	}
+
+	fn call(&mut self, function: TypedFunc<(i32, i32), i64>, bytes: &[u8]) -> Result<Vec<u8>> {
 		ensure!(bytes.len() <= INPUT_LIMIT, "WASM 卡组输入超过 4 MiB");
 		self.store.set_fuel(FUEL)?;
 		let pointer: i32 = self.allocate.call(&mut self.store, bytes.len() as i32).context("WASM 分配输入内存失败")?;
 		ensure!(pointer != 0, "WASM 分配输入内存失败");
 		self.memory.write(&mut self.store, pointer as u32 as usize, &bytes).context("WASM 输入内存越界")?;
 		let mut output: Option<(i32, i32)> = None;
-		let result: Result<Classification> = (|| {
-			let packed: u64 = self.classify.call(&mut self.store, (pointer, bytes.len() as i32)).context("WASM 分类执行失败（可能耗尽燃料或发生 trap）")? as u64;
+		let result: Result<Vec<u8>> = (|| {
+			let packed: u64 = function.call(&mut self.store, (pointer, bytes.len() as i32)).context("WASM 执行失败（可能耗尽燃料或发生 trap）")? as u64;
 			let address: usize = (packed as u32) as usize;
 			let length: usize = (packed >> 32) as usize;
 			ensure!(address > 0 && length > 0 && length <= OUTPUT_LIMIT && address.checked_add(length).is_some_and(|end: usize| end <= self.memory.data_size(&self.store)), "WASM 输出地址或长度无效");
@@ -199,9 +227,7 @@ impl CoreDeck {
 			output = Some((address as i32, length as i32));
 			let mut data: Vec<u8> = vec![0; length];
 			self.memory.read(&self.store, address, &mut data)?;
-			let result: Classification = serde_json::from_slice(&data).context("WASM 分类结果必须是包含 id 和 name 的 JSON 对象")?;
-			ensure!(!result.id.trim().is_empty() && result.id.len() <= 128 && !result.name.trim().is_empty() && result.name.chars().count() <= 100, "WASM 标目标识或名称无效");
-			Ok(result)
+			Ok(data)
 		})();
 		self.store.set_fuel(FUEL)?;
 		if let Some(output) = output { self.release.call(&mut self.store, output).context("WASM 释放输出失败")?; }
@@ -209,4 +235,3 @@ impl CoreDeck {
 		result
 	}
 }
-

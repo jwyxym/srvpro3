@@ -1,8 +1,8 @@
 use anyhow::Result;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::{Duration, Instant}};
-use srvpro3_plugin::{Deck as PluginDeck, deck::Classification};
+use std::{collections::{BTreeMap, BTreeSet}, time::{Duration, Instant}};
+use srvpro3_plugin::{Deck as PluginDeck, deck::{Classification, PieItem}};
 use srvpro3_deck::Deck;
 use super::entity::{Column, Entity};
 
@@ -57,7 +57,7 @@ impl Record {
 #[derive(Default, Serialize)]
 pub struct Totals {
 	pub usage_distribution: Vec<Bucket>,
-	pub archetypes: Vec<Bucket>,
+	pub archetypes: Vec<PieItem>,
 	pub classification_enabled: bool,
 	pub total_duels: u64,
 	pub total_decks: u64,
@@ -144,7 +144,29 @@ pub async fn calculate(id: Option<u32>, room_type: Option<RoomType>, start: i64,
 			Bucket { id: "unused".into(), name: "未使用该卡".into(), value: totals.total_decks - totals.used_decks },
 		];
 	}
-	totals.archetypes = archetypes.into_values().collect();
-	totals.archetypes.sort_by(|left: &Bucket, right: &Bucket| right.value.cmp(&left.value).then(left.id.cmp(&right.id)));
+	let mut buckets: Vec<Bucket> = archetypes.into_values().collect();
+	buckets.sort_by(|left: &Bucket, right: &Bucket| right.value.cmp(&left.value).then(left.id.cmp(&right.id)));
+	let total: u64 = buckets.iter().map(|bucket: &Bucket| bucket.value).sum();
+	let mut items: Vec<PieItem> = buckets.into_iter().map(|bucket: Bucket| PieItem { id: bucket.id, name: bucket.name, value: bucket.value as f64 }).collect();
+	if let Some(mut classifier) = classifier {
+		items = tokio::task::spawn_blocking(move || -> Result<Vec<PieItem>> {
+			anyhow::ensure!(Instant::now() < deadline, "卡组分类统计超时");
+			if total == 0 { return Ok(items); }
+			let input: Vec<PieItem> = items.iter().map(|item: &PieItem| PieItem { id: item.id.clone(), name: item.name.clone(), value: item.value / total as f64 * 100.0 }).collect();
+			let Some(mut output) = classifier.merge_archetypes(&input)? else { return Ok(items); };
+			let mut selected: BTreeSet<String> = BTreeSet::new();
+			let mut sum: f64 = 0.0;
+			for item in &output {
+				anyhow::ensure!(!item.id.trim().is_empty() && item.id.len() <= 128 && !item.name.trim().is_empty() && item.name.chars().count() <= 100, "WASM 饼图标识或名称无效");
+				anyhow::ensure!(item.value.is_finite() && item.value >= 0.0, "WASM 饼图占比无效");
+				anyhow::ensure!(selected.insert(item.id.clone()), "WASM 饼图包含重复的标目 ID");
+				sum += item.value;
+			}
+			anyhow::ensure!((sum - 100.0).abs() <= 0.0001, "WASM 饼图占比总和必须为 100");
+			for item in &mut output { item.value = item.value / 100.0 * total as f64; }
+			Ok(output)
+		}).await??;
+	}
+	totals.archetypes = items;
 	Ok(totals)
 }

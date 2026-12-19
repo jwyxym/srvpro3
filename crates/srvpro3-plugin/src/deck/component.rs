@@ -5,7 +5,7 @@ use srvpro3_cards::CardsSnapshot;
 use srvpro3_deck::Deck as DeckData;
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, component::{Component, ComponentExportIndex, Instance, Linker, ResourceTable, TypedFunc}, error::Context as WasmContext};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, p2};
-use super::{Classification, Input, INPUT_LIMIT, OUTPUT_LIMIT};
+use super::{Classification, Input, PieItem, INPUT_LIMIT, OUTPUT_LIMIT};
 
 const FUEL: u64 = 100_000_000;
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
@@ -26,6 +26,7 @@ pub(super) struct ComponentDeck {
 	cards: Arc<CardsSnapshot>,
 	store: Store<State>,
 	classify: TypedFunc<(String,), (String,)>,
+	merge: Option<TypedFunc<(String,), (String,)>>,
 }
 
 impl ComponentDeck {
@@ -55,11 +56,25 @@ impl ComponentDeck {
 		let interface: ComponentExportIndex = instance.get_export_index(&mut store, None, "srvpro3:plugin/deck").context("Component 缺少 srvpro3:plugin/deck 接口")?;
 		let export: ComponentExportIndex = instance.get_export_index(&mut store, Some(&interface), "classify-deck").context("Component 缺少 classify-deck 导出")?;
 		let classify: TypedFunc<(String,), (String,)> = instance.get_typed_func(&mut store, export).context("Component classify-deck 必须为 (string) -> string")?;
+		let merge: Option<TypedFunc<(String,), (String,)>> = match instance.get_export_index(&mut store, Some(&interface), "merge-archetypes") {
+			Some(export) => Some(instance.get_typed_func(&mut store, export).context("Component merge-archetypes 必须为 (string) -> string")?),
+			None => None,
+		};
 		let cards: Arc<CardsSnapshot> = srvpro3_cards::get()?;
-		Ok(Self { cards, store, classify })
+		Ok(Self { cards, store, classify, merge })
 	}
 
 	pub(super) fn cards(&self) -> &CardsSnapshot { &self.cards }
+
+	pub(super) fn merge_archetypes(&mut self, bytes: &[u8]) -> Result<Option<Vec<PieItem>>> {
+		let Some(merge) = self.merge else { return Ok(None); };
+		ensure!(bytes.len() <= INPUT_LIMIT, "WASM 标目输入超过 4 MiB");
+		let json: String = String::from_utf8(bytes.to_vec())?;
+		self.store.set_fuel(FUEL)?;
+		let (output,): (String,) = merge.call(&mut self.store, (json,)).context("Component 合并执行失败")?;
+		ensure!(!output.is_empty() && output.len() <= OUTPUT_LIMIT, "Component 输出长度无效");
+		Ok(Some(serde_json::from_str(&output).context("Component 合并结果必须是饼图数据数组")?))
+	}
 
 	pub(super) fn classify(&mut self, deck: &DeckData) -> Result<Classification> {
 		deck.validate()?;
