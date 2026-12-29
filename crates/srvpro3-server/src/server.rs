@@ -458,6 +458,8 @@ impl Server {
 			record.lock().unwrap().tournament = admission.as_ref().map(tournament::Admission::create_room);
 			let mut configuration: ygopro::Configuration = ygopro::Configuration::default();
 			options.configure(&mut configuration);
+			// 上游默认启用中途观战补发；由 spectate 统一处理，避免两次回放导致客户端从头播放。
+			let _: Option<()> = configuration.disable_plugin::<()>(ygopro::plugin::soumatou::NAME);
 			if watch { configuration.enable_plugin(spectate::NAME); }
 			if admission.is_some() { configuration.enable_plugin(tournament::plugin::NAME); }
 			configuration.enable_plugin(resilience::NAME);
