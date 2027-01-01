@@ -56,7 +56,7 @@ wasmtime = { version = "50.0.0", default-features = false, features = ["std", "r
 wasmtime-wasi = { version = "50.0.0", default-features = false, features = ["p1", "p2"] }
 ygopro = { version = "0.2.1", default-features = false, features = ["koishi", "forge"] }
 ygopro-data = { version = "0.1.8", default-features = false }
-ygopro-core-wrapper = { version = "0.2.1", default-features = false, features = ["koishi", "lua54"] }
+ygopro-core-wrapper = { version = "0.2.2", default-features = false, features = ["koishi", "lua54"] }
 ygopro-handler = "0.1.4"
 ygopro-derive = "0.1.3"
 ygopro_cdb_reader = "0.1.7"

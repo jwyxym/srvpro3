@@ -5942,9 +5942,9 @@ dependencies = [
 
 [[package]]
 name = "ygopro-core-wrapper"
-version = "0.2.1+5b97f8c4fb"
+version = "0.2.2+18bd93792b"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a6cace6377394d21b1fd09737bc43159e52f88da249effc1173bd2a97b772fd"
+checksum = "b025221105f4b8746f168ab0e27b784d2a2725c67d29dfa39736d867b8bacc77"
 dependencies = [
  "cc",
  "glob",
